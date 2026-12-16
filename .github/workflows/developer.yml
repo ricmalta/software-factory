@@ -1,0 +1,323 @@
+# Reusable workflow: runs Claude as the developer, unattended, on an issue or pull request
+# marked `ready-for-development`.
+#
+# The caller (examples/caller/.github/workflows/developer.yml) owns the triggers,
+# the permissions and the concurrency group. Don't add a concurrency group here: the same
+# group in caller and callee would make the run cancel itself.
+# In a called workflow the `github` context is the caller's, so `github.repository`, the
+# event and the checkout below are all the project's, never this repository's.
+#
+# The label is removed at the end of every PR run so it can be added again.
+name: Developer
+
+on:
+  workflow_call:
+    inputs:
+      number:
+        description: Pull request number, for workflow_dispatch runs (the QA hand-off)
+        type: string
+        default: ''
+      model:
+        type: string
+        default: claude-opus-5-5
+      max_turns:
+        description: >-
+          Safety net only: the action marks a finished run as failed when it used more turns
+          than this. The job timeout is the real limit.
+        type: number
+        default: 200
+      timeout_minutes:
+        type: number
+        default: 60
+      extra_allowed_tools:
+        description: Comma-separated tools added to the base list, e.g. `Bash(npm:*),Bash(npx:*)`
+        type: string
+        default: ''
+      verify:
+        description: The checks that must pass before the developer commits, as prompt text
+        type: string
+        default: the tests and checks that AGENTS.md asks for
+      project_rules:
+        description: Extra project rules for the developer, as prompt text
+        type: string
+        default: ''
+      log_retention_days:
+        type: number
+        default: 90
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: true
+
+permissions: {}
+
+jobs:
+  developer:
+    # Fork PRs are blocked (same-repository PRs only).
+    # Dispatched runs are checked in "Resolve the pull request".
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.label.name == 'ready-for-development' &&
+       (github.event_name == 'issues' ||
+        github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      id-token: write # Claude GitHub App token exchange
+      actions: read
+    env:
+      NUMBER: ${{ github.event.issue.number || github.event.pull_request.number || inputs.number }}
+      KIND: ${{ github.event_name == 'issues' && 'issue' || 'pull request' }}
+    steps:
+      - name: Resolve the pull request
+        id: pr
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "::error::number must be a pull request number."
+            exit 1
+          fi
+          pr="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq '[.head.repo.full_name, .head.ref, .state] | @tsv')"
+          IFS=$'\t' read -r head_repo head_ref state <<<"$pr"
+          if [ "$head_repo" != "$GITHUB_REPOSITORY" ] || [ "$state" != "open" ]; then
+            echo "::error::#$NUMBER must be an open pull request from this repository."
+            exit 1
+          fi
+          echo "head_ref=$head_ref" >> "$GITHUB_OUTPUT"
+
+      # One issue, one branch, one PR. A run started from an issue continues what an earlier run
+      # left, instead of opening a second PR. Branches are found by the issue number in their name
+      # (`<type>/<issue>-<description>`, or `agent/issue-<issue>` from before that scheme).
+      - name: Find earlier work on the issue
+        id: work
+        if: github.event_name == 'issues'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import json, os, re, subprocess
+
+          repo, number = os.environ["GITHUB_REPOSITORY"], os.environ["NUMBER"]
+          TYPES = "feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert"
+          LINKED = """query($owner: String!, $name: String!, $issue: Int!) {
+            repository(owner: $owner, name: $name) { issue(number: $issue) {
+              closedByPullRequestsReferences(first: 50) { nodes { number } } } } }"""
+
+          def gh(*args):
+              return json.loads(subprocess.run(["gh", "api", *args], check=True, stdout=subprocess.PIPE, text=True).stdout or "null")
+
+          def listing(path):
+              return [item for page in gh("--paginate", "--slurp", f"repos/{repo}/{path}") for item in page]
+
+          def belongs(branch, issue):
+              return re.match(rf"(?:(?:{TYPES})/{issue}-|agent/issue-{issue}$)", branch)
+
+          def open_prs(issue):
+              """Open PRs of this repository for the issue: by branch name, or because they close it."""
+              owner, name = repo.split("/")
+              found = gh("graphql", "-f", f"query={LINKED}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"issue={issue}")
+              linked = {pr["number"] for pr in found["data"]["repository"]["issue"]["closedByPullRequestsReferences"]["nodes"]}
+              return [pr for pr in listing("pulls?state=open&per_page=100")
+                      if (pr["head"]["repo"] or {}).get("full_name") == repo
+                      and (pr["number"] in linked or belongs(pr["head"]["ref"], issue))]
+
+          def stop(text):
+              gh(f"repos/{repo}/issues/{number}/comments", "-f", f"body={text}")
+              raise SystemExit("::error::" + text.replace("\n", " "))
+
+          prs = open_prs(number)
+          if len(prs) > 1:
+              stop("This issue has several open pull requests (" + ", ".join(f"#{pr['number']}" for pr in prs)
+                   + "). Close all but one, then add `ready-for-development` again.")
+          branch, pr, used = "", "", []
+          if prs:
+              branch, pr = prs[0]["head"]["ref"], str(prs[0]["number"])
+          else:
+              names = [ref["ref"].removeprefix("refs/heads/") for ref in listing("git/matching-refs/heads/?per_page=100")]
+              left = []
+              for name in filter(lambda n: belongs(n, number), names):
+                  # A branch whose PR was merged or closed is finished: start again from the default branch.
+                  closed = listing(f"pulls?state=all&head={repo.split('/')[0]}:{name}&per_page=100")
+                  (used if closed else left).append(name)
+              if len(left) > 1:
+                  stop("This issue has several branches without a pull request (" + ", ".join(f"`{n}`" for n in left)
+                       + "). Delete all but one, then add `ready-for-development` again.")
+              branch = left[0] if left else ""
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"branch={branch}\npr={pr}\nused={' '.join(used)}\n")
+          print(f"branch={branch or 'none'} pr={pr or 'none'} finished={used}")
+
+      # The developer pushes its branch with these credentials, so they must persist.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 # zizmor: ignore[artipacked]
+        with:
+          # For a PR, work on its head branch so commits can be pushed to it. For an issue, on the
+          # branch of earlier work; without any, on the default branch.
+          ref: ${{ steps.pr.outputs.head_ref || steps.work.outputs.branch || github.event.pull_request.head.ref || '' }}
+          fetch-depth: 0
+
+      # Toolchain, dependencies and network blocks belong to the project. `./` is the
+      # checked-out project, not this repository.
+      - name: Project setup
+        if: hashFiles('.github/actions/developer-setup/action.yml') != ''
+        uses: ./.github/actions/developer-setup # zizmor: ignore[self-repository]
+
+      - name: Run the developer
+        id: developer
+        uses: anthropics/claude-code-action@8691f69327002595490e21392d8cf8d0308763df # v1.0.294
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Developer PRs are opened by the Claude App, which can also add the label.
+          # github-actions[bot] is the actor of the QA hand-off (the QA workflow runs `gh workflow run`
+          # with GITHUB_TOKEN). GITHUB_TOKEN can start no other event, so only our own workflows match it.
+          allowed_bots: "claude[bot],github-actions[bot]"
+          # Only same-repository PRs reach this job, and the developer must run npm on them; the
+          # default would deny npm on PRs whose author (claude[bot]) has no confirmed write access.
+          restrict_untrusted_prs: "false"
+          claude_args: >-
+            --model ${{ inputs.model }}
+            --max-turns ${{ inputs.max_turns }}
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(git:*),Bash(gh issue:*),Bash(gh pr:*)${{ inputs.extra_allowed_tools && format(',{0}', inputs.extra_allowed_tools) }}"
+          prompt: |
+            REPO: ${{ github.repository }}
+            ${{ env.KIND }} #${{ env.NUMBER }} was marked `ready-for-development` (by a maintainer or the QA reviewer).
+            You are working on it unattended.
+            EARLIER BRANCH: ${{ steps.work.outputs.branch || 'none' }}
+            EARLIER PULL REQUEST: ${{ steps.work.outputs.pr && format('#{0}', steps.work.outputs.pr) || 'none' }}
+            BRANCH NAMES ALREADY USED: ${{ steps.work.outputs.used || 'none' }}
+
+            1. Read the ${{ env.KIND }} and its comments with `gh issue view` / `gh pr view --comments`.
+            2. Follow AGENTS.md and docs/agents/ (if it exists), plus the project rules at the end.
+               **QA hand-off**: on a pull request whose latest `<!-- qa-review round=N ... -->` comment
+               comes after your last `<!-- qa-fix ... -->` comment, your task is that review's findings
+               (it lists blocking findings B1, B2… and nits N1, N2…; inline comments point at lines).
+               - Address every blocking finding. If one is wrong (the issue or AGENTS.md says otherwise,
+                 or it misreads the code), don't change the code for it: dispute it with a reason.
+               - Nits are optional.
+               - Instead of step 6, post one comment whose first line is exactly
+                 `<!-- qa-fix round=N -->`, then one line per finding: `B1: fixed in <short sha>`,
+                 `B2: disputed: <reason>`, `N1: skipped: <reason>`.
+               - If you made no commits (every finding disputed), also run
+                 `gh pr edit ${{ env.NUMBER }} --add-label needs-qa` so QA checks your replies.
+                 When you push, CI runs and then QA reviews again by itself.
+            3. Implement the change.
+            4. Run ${{ inputs.verify }}. Everything must pass.
+            5. Commit your work with git, with Conventional Commits messages: `<type>(<scope>): <what
+               changed>`, in the imperative, where type is feat, fix, docs, style, refactor, perf,
+               test, build, ci, chore or revert, and the scope is optional. Do not add a
+               Co-Authored-By trailer.
+               One issue has one branch and one pull request. Never open a second one:
+               - For a **pull request**: commit on the checked-out head branch and `git push`. Don't
+                 create a branch or a pull request.
+               - For an **issue** with an EARLIER BRANCH: it is checked out. See what it already does
+                 (`git log`, `git diff`), continue there and push to it. If there is an EARLIER PULL
+                 REQUEST, read its comments and don't create another.
+               - For an **issue** without one: create the branch
+                 `<type>/${{ env.NUMBER }}-<short-description>` (lowercase words joined by dashes, e.g.
+                 `feat/${{ env.NUMBER }}-spec-filters`; none of the names already used) and push it.
+               - When an issue has no pull request yet, open one with `gh pr create`: its title is a
+                 Conventional Commits message for the whole change, and its body has
+                 "Closes #${{ env.NUMBER }}".
+            6. Add a short summary comment to the triggering ${{ env.KIND }}
+               (`gh issue comment` / `gh pr comment`).
+
+            If the request is unclear or you're blocked, don't change any code. Instead, add a comment
+            that explains what's missing, add the `needs-info` label and remove the `ready-for-development` label
+            (`gh issue edit` / `gh pr edit` with `--add-label` / `--remove-label`).
+
+            Project rules:
+            ${{ inputs.project_rules || 'none beyond AGENTS.md' }}
+
+      # Shows denied tool calls, turns and cost. Set on failure too, but not after a timeout.
+      - name: Keep the execution log
+        if: always() && steps.developer.outputs.execution_file != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: developer-${{ env.NUMBER }}-run${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.developer.outputs.execution_file }}
+          retention-days: ${{ inputs.log_retention_days }}
+          if-no-files-found: ignore
+
+      # The model can open PRs, so check the result: one open PR per issue, and for new work the
+      # agreed branch name and PR title. Nothing is closed or renamed: a failed run asks a human.
+      - name: Check the pull request
+        if: steps.developer.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ steps.pr.outputs.head_ref || github.event.pull_request.head.ref }}
+          EARLIER_BRANCH: ${{ steps.work.outputs.branch }}
+          EARLIER_PR: ${{ steps.work.outputs.pr }}
+        shell: python
+        run: |
+          import json, os, re, subprocess
+
+          repo, number = os.environ["GITHUB_REPOSITORY"], os.environ["NUMBER"]
+          TYPES = "feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert"
+          LINKED = """query($owner: String!, $name: String!, $issue: Int!) {
+            repository(owner: $owner, name: $name) { issue(number: $issue) {
+              closedByPullRequestsReferences(first: 50) { nodes { number } } } } }"""
+
+          def gh(*args):
+              return json.loads(subprocess.run(["gh", "api", *args], check=True, stdout=subprocess.PIPE, text=True).stdout or "null")
+
+          def listing(path):
+              return [item for page in gh("--paginate", "--slurp", f"repos/{repo}/{path}") for item in page]
+
+          def belongs(branch, issue):
+              return re.match(rf"(?:(?:{TYPES})/{issue}-|agent/issue-{issue}$)", branch)
+
+          def open_prs(issue):
+              """Open PRs of this repository for the issue: by branch name, or because they close it."""
+              owner, name = repo.split("/")
+              found = gh("graphql", "-f", f"query={LINKED}", "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"issue={issue}")
+              linked = {pr["number"] for pr in found["data"]["repository"]["issue"]["closedByPullRequestsReferences"]["nodes"]}
+              return [pr for pr in listing("pulls?state=open&per_page=100")
+                      if (pr["head"]["repo"] or {}).get("full_name") == repo
+                      and (pr["number"] in linked or belongs(pr["head"]["ref"], issue))]
+
+          def stop(text):
+              gh(f"repos/{repo}/issues/{number}/comments", "-f", f"body={text}")
+              raise SystemExit("::error::" + text.replace("\n", " "))
+
+          issue, from_issue = number, os.environ["KIND"] == "issue"
+          if not from_issue:
+              found = re.match(rf"(?:(?:{TYPES})/(\d+)-|agent/issue-(\d+)$)", os.environ["HEAD_REF"])
+              if not found:
+                  raise SystemExit(0)  # not a branch for an issue
+              issue = found[1] or found[2]
+              try:
+                  is_pr = "pull_request" in gh(f"repos/{repo}/issues/{issue}")
+              except subprocess.CalledProcessError:
+                  is_pr = True  # no such issue
+              if is_pr:
+                  raise SystemExit(0)
+
+          prs = open_prs(issue)
+          if len(prs) > 1:
+              stop(f"Issue #{issue} now has several open pull requests (" + ", ".join(f"#{pr['number']}" for pr in prs)
+                   + "). There should be one: close the others.")
+          if not from_issue:
+              raise SystemExit(0)
+          if not prs:
+              print("::warning::The developer opened no pull request. Its comment on the issue should say why.")
+              raise SystemExit(0)
+
+          pr, problems = prs[0], []
+          if not os.environ["EARLIER_BRANCH"] and not re.fullmatch(rf"(?:{TYPES})/{issue}-[a-z0-9]+(?:-[a-z0-9]+)*", pr["head"]["ref"]):
+              problems.append(f"the branch `{pr['head']['ref']}` isn't named `<type>/{issue}-<short-description>`")
+          if not os.environ["EARLIER_PR"] and not re.match(rf"(?:{TYPES})(?:\([^()]+\))?!?: \S", pr["title"]):
+              problems.append("the title isn't a Conventional Commits title, such as `feat(search): add filters`")
+          if problems:
+              stop(f"Pull request #{pr['number']} needs a fix: " + "; ".join(problems) + ".")
+
+      # Remove the label so it can be added again for the next QA round. With GITHUB_TOKEN this
+      # starts no workflow, so the caller's `cancel` job (triage-labels.yml) doesn't run.
+      - name: Remove ready-for-development
+        if: always() && github.event_name != 'issues'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$NUMBER/labels/ready-for-development" --silent || true

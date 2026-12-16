@@ -1,0 +1,37 @@
+name: Bug
+description: A workflow doesn't do what it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Remove tokens and private code from anything you paste.
+  - type: dropdown
+    id: workflow
+    attributes:
+      label: Workflow
+      options: [planner, developer, qa-review, smoke-test, example callers, docs]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The release or commit SHA your caller pins
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: caller
+    attributes:
+      label: Your caller workflow
+      render: yaml
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines
+      render: text

@@ -1,0 +1,348 @@
+# Reusable workflow: QA review of pull requests by a second model, which hands blocking
+# findings back to the developer (developer.yml, through the caller's workflow).
+#
+#   developer PR → the project's CI → QA review (this file, called by CI with the job results)
+#     ├─ no blocking findings → `qa-passed`; a human merges
+#     └─ blocking findings    → `ready-for-development` + the caller's developer workflow started for the PR
+#                               → the developer fixes or disputes and pushes → CI → QA round 2 …
+#   After `max_fix_rounds` fix rounds, blocking findings get `ready-for-human` instead.
+#
+# Called from two places in a project (see examples/caller/):
+#   - its CI, with `ci`, after every run of a same-repo, non-draft PR opened by the Claude App;
+#   - its qa-review.yml on `pull_request` (labeled, ready_for_review, synchronize), without `ci`:
+#     `needs-qa` reviews any same-repo PR now, a developer PR marked ready is reviewed, and a push
+#     removes `qa-passed`. On PRs not opened by claude[bot] the review is only posted.
+# The `github` context is the caller's, so everything below acts on the project's repository.
+#
+# Who does what:
+#   - The model only reads, posts inline comments with the action's own tool
+#     (mcp__github_inline_comment__create_inline_comment: no shell command to mismatch),
+#     and returns its verdict, summary and the files it reviewed as structured output (no
+#     file to write, no shell command to get wrong).
+#   - The "Publish" step does everything that must not fail, with GITHUB_TOKEN: posts the
+#     summary under the marker `<!-- qa-review round=N sha=<head sha> -->` (rounds are counted
+#     from these markers), sets the labels and starts the developer workflow with
+#     `gh workflow run` (the one way GITHUB_TOKEN may start a workflow; labels it adds start none).
+#
+# The action's execution log is kept as a run artifact, to see denied tool calls.
+#
+# Setup: see README.md.
+name: QA review
+
+on:
+  workflow_call:
+    inputs:
+      ci:
+        description: CI job results, as `job=result` pairs; empty when not called from CI
+        type: string
+        default: ''
+      model:
+        type: string
+        default: claude-sonnet-5-5
+      max_turns:
+        type: number
+        default: 60
+      max_fix_rounds:
+        description: Fix rounds the developer gets before a human takes over
+        type: number
+        default: 2
+      developer_workflow:
+        description: File name of the project's workflow that calls developer.yml
+        type: string
+        default: developer.yml
+      review_focus:
+        description: Project rules the reviewer should check in particular, as prompt text
+        type: string
+        default: ''
+      log_retention_days:
+        type: number
+        default: 90
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: true
+
+permissions: {}
+
+env:
+  PR: ${{ github.event.pull_request.number }}
+
+jobs:
+  stale:
+    name: Remove qa-passed after a push
+    if: >-
+      inputs.ci == '' && github.event.action == 'synchronize' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'qa-passed')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR/labels/qa-passed" --silent
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  review:
+    name: QA review
+    # Fork PRs are never reviewed (same-repository PRs only).
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft &&
+      (inputs.ci != '' ||
+       (github.event.action == 'labeled' && github.event.label.name == 'needs-qa') ||
+       (github.event.action == 'ready_for_review' && github.event.pull_request.user.login == 'claude[bot]'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: qa-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write # Claude GitHub App token exchange
+      actions: write # read CI runs and logs; start the developer workflow (workflow_dispatch)
+      checks: read
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+      PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+      CI_RESULTS: ${{ inputs.ci }}
+      MAX_FIX_ROUNDS: ${{ inputs.max_fix_rounds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare the round
+        id: round
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+
+          # A newer push gets its own CI run and review: don't review an old commit.
+          current="$(gh api "repos/$repo/pulls/$PR" --jq .head.sha)"
+          if [ "$current" != "$HEAD_SHA" ]; then
+            echo "::notice::PR #$PR moved on to $current; that commit gets its own review."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Clear the trigger and the old verdict (GITHUB_TOKEN: starts no workflows).
+          for label in needs-qa qa-passed; do
+            gh api -X DELETE "repos/$repo/issues/$PR/labels/$label" --silent 2>/dev/null || true
+          done
+
+          # Earlier rounds, from the marker comments the Publish step posts.
+          markers="$(gh api --paginate "repos/$repo/issues/$PR/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | .body | split("\n")[0]
+                  | select(test("^<!-- qa-review round=[0-9]+ sha=[0-9a-f]{40} -->$"))')"
+          prev="$(grep -c . <<<"$markers" || true)"
+          round=$((prev + 1))
+          last_sha=""
+          if [ "$prev" -gt 0 ]; then
+            last_sha="$(tail -n1 <<<"$markers" | sed -E 's/.*sha=([0-9a-f]{40}).*/\1/')"
+            # After a force-push the old head may be gone or unrelated: review everything again.
+            if ! git merge-base --is-ancestor "$last_sha" HEAD 2>/dev/null; then
+              last_sha=""
+            fi
+          fi
+
+          # Who fixes blocking findings: the developer (its own PRs, up to MAX_FIX_ROUNDS),
+          # a human after that, and nobody automatically on a human's PR.
+          if [ "$PR_AUTHOR" != "claude[bot]" ]; then
+            handoff=none
+          elif [ "$round" -le "$MAX_FIX_ROUNDS" ]; then
+            handoff=developer
+          else
+            handoff=human
+          fi
+
+          {
+            echo "skip=false"
+            echo "number=$round"
+            echo "last_sha=$last_sha"
+            echo "diff_base=${last_sha:-origin/$BASE_REF}"
+            echo "handoff=$handoff"
+          } >> "$GITHUB_OUTPUT"
+          echo "Round $round (previous review at ${last_sha:-none}), handoff: $handoff"
+
+      - name: Review
+        id: review
+        if: steps.round.outputs.skip == 'false'
+        uses: anthropics/claude-code-action@8691f69327002595490e21392d8cf8d0308763df # v1.0.294
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # CI and the `needs-qa` label can be started by the developer's own pushes and labels, and
+          # github-actions[bot] is the actor when a run descends from the QA hand-off
+          # (`gh workflow run` with GITHUB_TOKEN), as in developer.yml.
+          allowed_bots: "claude[bot],github-actions[bot]"
+          # Post inline comments as they're made: this reviewer's comments are never probes.
+          classify_inline_comments: "false"
+          claude_args: >-
+            --model ${{ inputs.model }}
+            --max-turns ${{ inputs.max_turns }}
+            --allowedTools "Read,Glob,Grep,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh issue view:*),mcp__github_inline_comment__create_inline_comment,mcp__github_ci__get_ci_status,mcp__github_ci__get_workflow_run_details,mcp__github_ci__download_job_log"
+            --json-schema '{"type":"object","properties":{"verdict":{"type":"string","enum":["pass","changes"]},"blocking":{"type":"integer","minimum":0},"nits":{"type":"integer","minimum":0},"summary":{"type":"string","minLength":1},"files_reviewed":{"type":"array","items":{"type":"string"}}},"required":["verdict","blocking","nits","summary","files_reviewed"]}'
+          prompt: |
+            REPO: ${{ github.repository }}
+            PULL REQUEST: #${{ env.PR }} (base `${{ env.BASE_REF }}`, head ${{ env.HEAD_SHA }}, author ${{ env.PR_AUTHOR }})
+            ROUND: ${{ steps.round.outputs.number }}
+            PREVIOUS REVIEW AT: ${{ steps.round.outputs.last_sha || 'none (first review, or history was rewritten)' }}
+            CI RESULTS: ${{ env.CI_RESULTS || 'not given: read them with mcp__github_ci__get_ci_status' }}
+
+            You are the QA reviewer of this pull request, working unattended. You only read and
+            comment on lines: never edit code, commit or push. The developer agent
+            fixes what you find, so each finding must be specific enough to act on without asking you.
+
+            ## 1. Gather context
+            - `gh pr view ${{ env.PR }} --json title,body,comments` for the description and the discussion
+              (plain `gh pr view` fails here: this token can't read check status).
+            - The issue it closes (`Closes #N` in the body): `gh issue view N --comments`. That is the spec.
+            - AGENTS.md and docs/agents/ (if it exists).
+            - The diff. Run each command on its own, exactly as written:
+              - First review (no previous review): `git diff --stat origin/${{ env.BASE_REF }}...HEAD`,
+                then `git diff origin/${{ env.BASE_REF }}...HEAD`. Read **every** changed file's diff
+                before deciding, tests and docs included; open the full file with Read where the diff
+                alone isn't enough. Don't filter the diff by directory: every file counts.
+              - Later rounds: your previous `<!-- qa-review ... -->` comment, the developer's reply
+                (`<!-- qa-fix ... -->`), and the new commits only:
+                `git diff ${{ steps.round.outputs.last_sha || format('origin/{0}', env.BASE_REF) }}..HEAD`.
+
+            ## 2. Review
+            Check, in this order:
+            1. **CI**: every CI job that isn't `success` or `skipped` is a blocking finding. Name the job
+               and the failing step and error (mcp__github_ci__get_workflow_run_details,
+               mcp__github_ci__download_job_log, then Read the log file).
+            2. **Spec**: does the change do what the issue asks, no more and no less?
+            3. **Standards**: the AGENTS.md rules, AGENTS.md updated when behaviour changes, and
+               pinned actions and least-privilege permissions in workflows. A commit message or PR
+               title that doesn't follow Conventional Commits is only a nit.
+            4. **Correctness**: bugs, unhandled edge cases, missing or weak tests.
+            5. **Security**: secrets, injection, unsafe handling of untrusted input.
+            6. **Project focus**: ${{ inputs.review_focus || 'nothing beyond AGENTS.md' }}
+
+            Severity:
+            - **blocking**: a bug, a broken AGENTS.md rule, a spec gap, a failing CI job, a missing test.
+            - **nit**: style or a small improvement the developer may skip.
+            Only report what you verified in the code. No praise, no restating the diff.
+
+            Rounds after the first: for each earlier blocking finding, decide whether it is
+            **fixed**, **still open** (repeat it as a blocking finding) or **disputed**. When the
+            developer disputed one, accept a reasoned answer that the issue or AGENTS.md supports and
+            drop the finding. Then review only the new commits. Don't raise new nits on code you
+            already reviewed: the goal is to converge.
+
+            ## 3. Report
+            a) Inline comments: for each finding tied to a line that is in the diff, call
+               `mcp__github_inline_comment__create_inline_comment` with `path`, `line` (in the new
+               file; `startLine` too for a range), `side: "RIGHT"`, `commit_id: "${{ env.HEAD_SHA }}"`
+               and a body starting with the finding's id, e.g. `**B1** …`. If a call fails because the
+               line isn't in the diff, leave that finding to the summary.
+            b) The summary: Markdown in the `summary` field of your structured output (don't write a
+               file). Don't add a marker or say what happens next: the workflow adds both.
+
+               ## QA review, round ${{ steps.round.outputs.number }}
+               **Verdict:** changes needed (N blocking, M nits) | passed (M nits)
+
+               ### Earlier findings          (rounds after the first only)
+               - **B1** (round 1): fixed | still open → B3 | dispute accepted: why
+
+               ### Blocking
+               1. **B1** `path/to/file.ts:42`: what is wrong, why (rule, issue or bug), what a fix looks like.
+
+               ### Nits
+               - **N1** `path:line`: ...
+
+               Number findings B1, B2… and N1, N2… afresh in each round. Leave out empty sections.
+
+            Don't post comments or change labels in any other way: the workflow does that.
+            Finish with the structured output:
+            - `verdict`: "changes" if there is any blocking finding, else "pass";
+            - `blocking`, `nits`: the counts in your summary;
+            - `summary`: the Markdown summary above;
+            - `files_reviewed`: every changed file whose diff you read (paths as `git diff --name-only`
+              prints them). The workflow lists any changed file missing here on the PR.
+
+      - name: Keep the execution log
+        if: always() && steps.review.outputs.execution_file != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-review-pr${{ github.event.pull_request.number }}-round${{ steps.round.outputs.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.review.outputs.execution_file }}
+          retention-days: ${{ inputs.log_retention_days }}
+          if-no-files-found: ignore
+
+      - name: Publish
+        if: steps.round.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTPUT: ${{ steps.review.outputs.structured_output }}
+          ROUND: ${{ steps.round.outputs.number }}
+          HANDOFF: ${{ steps.round.outputs.handoff }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          DIFF_BASE: ${{ steps.round.outputs.diff_base }}
+          DEVELOPER_WORKFLOW: ${{ inputs.developer_workflow }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+
+          verdict="" blocking="" nits=""
+          if [ -n "$OUTPUT" ]; then
+            verdict="$(jq -r '.verdict // empty' <<<"$OUTPUT")"
+            blocking="$(jq -r '.blocking // empty' <<<"$OUTPUT")"
+            nits="$(jq -r '.nits // empty' <<<"$OUTPUT")"
+          fi
+          if [ -z "$verdict" ]; then
+            echo "::error::The reviewer returned no verdict (see the qa-review artifact)."
+            exit 1
+          fi
+          summary="$(jq -r '.summary // empty' <<<"$OUTPUT")"
+          if [ -z "${summary//[[:space:]]/}" ]; then
+            echo "::error::The reviewer returned no summary (see the qa-review artifact)."
+            exit 1
+          fi
+
+          # Changed files the reviewer didn't say it read (round 1: the whole PR; later: new commits).
+          if [ "$DIFF_BASE" = "${DIFF_BASE#origin/}" ]; then range="$DIFF_BASE..HEAD"; else range="$DIFF_BASE...HEAD"; fi
+          missed="$(comm -23 <(git diff --name-only "$range" | sort -u) \
+                             <(jq -r '.files_reviewed[]? // empty' <<<"$OUTPUT" | sort -u))"
+
+          if [ "$verdict" = "pass" ]; then
+            next="Ready for a human to merge."
+          else
+            case "$HANDOFF" in
+              developer) next="Handed to the developer to fix (\`ready-for-development\`)." ;;
+              human) next="The $MAX_FIX_ROUNDS fix rounds are used up: handed to a human (\`ready-for-human\`)." ;;
+              *)     next="Add \`ready-for-development\` to have the developer fix these." ;;
+            esac
+          fi
+
+          # GitHub's comment limit is 65536 characters.
+          body="$RUNNER_TEMP/qa-comment.md"
+          {
+            echo "<!-- qa-review round=$ROUND sha=$HEAD_SHA -->"
+            head -c 60000 <<<"$summary"
+            if [ -n "$missed" ]; then
+              printf '\n\n> [!WARNING]\n> The reviewer did not report reading these changed files:\n'
+              tick='`'
+              while IFS= read -r f; do printf '> - %s%s%s\n' "$tick" "$f" "$tick"; done <<<"$(head -n 50 <<<"$missed")"
+            fi
+            printf '\n\n---\n%s\n' "$next"
+          } > "$body"
+          gh pr comment "$PR" --repo "$repo" --body-file "$body"
+
+          add_label() { gh api "repos/$repo/issues/$PR/labels" -f "labels[]=$1" --silent; }
+          if [ "$verdict" = "pass" ]; then
+            add_label qa-passed
+          elif [ "$HANDOFF" = "developer" ]; then
+            add_label ready-for-development
+            gh workflow run "$DEVELOPER_WORKFLOW" --repo "$repo" --ref "$DEFAULT_BRANCH" -f number="$PR"
+          elif [ "$HANDOFF" = "human" ]; then
+            add_label ready-for-human
+          fi
+          echo "QA round $ROUND: $verdict ($blocking blocking, $nits nits), handoff: $HANDOFF" >> "$GITHUB_STEP_SUMMARY"

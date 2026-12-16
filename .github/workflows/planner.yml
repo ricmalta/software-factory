@@ -1,0 +1,377 @@
+# Reusable workflow: Claude as the planner. It turns a rough idea in an issue into an epic
+# with sub-issues, in conversation with the maintainer.
+#
+#   `brainstorm` label → options, a recommendation and up to 3 questions; every comment by the
+#                        maintainer gets another reply. "Decisions so far" is kept in one comment.
+#   `ready-to-plan`    → a numbered breakdown. A comment that quotes it and says "approved"
+#                        creates the issues; any other comment gets a revised breakdown.
+#
+# Who does what:
+#   - The model only reads and returns structured output. Its token is the job's GITHUB_TOKEN
+#     (no Claude App token), which can't write code.
+#   - "Prepare" decides the mode and "Publish" posts and creates, both without the model. An
+#     approval is matched as text, and the issues come from the data stored in the approved
+#     comment, so what gets created is what was shown.
+#
+# Markers (first line of a comment by github-actions[bot]):
+#   <!-- planner-summary -->, <!-- planner-reply -->, <!-- planner-plan v=N -->
+# Created issues end with <!-- planner idea=N key=K -->: a re-run finds them and doesn't
+# create them again.
+#
+# The caller (examples/caller/.github/workflows/planner.yml) owns the triggers and permissions.
+# Comments posted with GITHUB_TOKEN start no workflows, so the planner can't answer itself.
+name: Planner
+
+on:
+  workflow_call:
+    inputs:
+      maintainer:
+        description: The only login the planner answers; empty = the repository's owner
+        type: string
+        default: ''
+      model:
+        type: string
+        default: claude-opus-5-5
+      max_turns:
+        type: number
+        default: 80
+      extra_allowed_tools:
+        description: Comma-separated read-only tools added to the base list, e.g. `WebSearch`
+        type: string
+        default: ''
+      project_rules:
+        description: Extra project rules for the planner, as prompt text
+        type: string
+        default: ''
+      log_retention_days:
+        type: number
+        default: 90
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: true
+
+permissions: {}
+
+jobs:
+  planner:
+    if: >-
+      !github.event.issue.pull_request && github.event.issue.state == 'open' &&
+      github.event.sender.login == (inputs.maintainer || github.repository_owner) &&
+      ((github.event_name == 'issues' && github.event.action == 'labeled' &&
+        (github.event.label.name == 'brainstorm' || github.event.label.name == 'ready-to-plan')) ||
+       (github.event_name == 'issue_comment' && github.event.action == 'created' &&
+        (contains(github.event.issue.labels.*.name, 'brainstorm') ||
+         contains(github.event.issue.labels.*.name, 'ready-to-plan'))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # One run per issue at a time, never cancelled: creating the issues must not stop halfway.
+    # GitHub keeps one waiting run; it rereads the whole thread, so no comment is missed.
+    concurrency:
+      group: planner-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NUMBER: ${{ github.event.issue.number }}
+      MAINTAINER: ${{ inputs.maintainer || github.repository_owner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # mode: brainstorm | plan (draft or revise) | create (approved) | none
+      - name: Prepare
+        id: prepare
+        shell: python
+        run: |
+          import json, os, re, subprocess
+
+          repo, number = os.environ["GITHUB_REPOSITORY"], os.environ["NUMBER"]
+
+          def gh(*args):
+              return json.loads(subprocess.run(["gh", "api", *args], check=True, stdout=subprocess.PIPE, text=True).stdout or "null")
+
+          def finish(mode, version=0, plan_id=""):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write(f"mode={mode}\nversion={version}\nplan_id={plan_id}\n")
+              print(f"mode={mode} version={version}")
+              raise SystemExit(0)
+
+          def say(text):
+              gh(f"repos/{repo}/issues/{number}/comments", "-f", "body=<!-- planner-reply -->\n" + text)
+
+          # The labels may have changed while this run was waiting.
+          issue = gh(f"repos/{repo}/issues/{number}")
+          labels = {label["name"] for label in issue["labels"]}
+          if issue["state"] != "open" or not labels & {"brainstorm", "ready-to-plan"}:
+              finish("none")
+          if "ready-to-plan" not in labels:
+              finish("brainstorm")
+
+          pages = gh("--paginate", "--slurp", f"repos/{repo}/issues/{number}/comments?per_page=100")
+          plans = []
+          for comment in (c for page in pages for c in page):
+              found = re.match(r"<!-- planner-plan v=(\d+) -->", comment["body"])
+              if found and comment["user"]["login"] == "github-actions[bot]":
+                  plans.append((int(found[1]), comment))
+          version, plan = max(plans, key=lambda p: p[0]) if plans else (0, None)
+
+          with open(os.environ["GITHUB_EVENT_PATH"]) as f:
+              comment = json.load(f).get("comment")
+          if not comment or not plan:
+              finish("plan", version + 1)
+
+          lines = (comment["body"] or "").splitlines()
+          quote = "\n".join(line for line in lines if line.lstrip().startswith(">"))
+          answer = " ".join(line for line in lines if not line.lstrip().startswith(">"))
+          answer = re.sub(r"[\W_]+", " ", answer).strip().lower()
+          if answer not in {"approved", "approve", "aprovado"}:
+              finish("plan", version + 1)
+          if not quote:
+              say(f"To approve, quote part of breakdown v{version} and write `approved` below the quote.")
+              finish("none")
+          quoted = re.search(r"Breakdown v(\d+)", quote)
+          if (quoted and int(quoted[1]) != version) or comment["created_at"] < plan["created_at"]:
+              say(f"Breakdown v{version} is newer than the one you approved. Quote that one to approve it.")
+              finish("none")
+          finish("create", version, plan["id"])
+
+      - name: Brainstorm
+        id: brainstorm
+        if: steps.prepare.outputs.mode == 'brainstorm'
+        uses: anthropics/claude-code-action@8691f69327002595490e21392d8cf8d0308763df # v1.0.294
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          claude_args: >-
+            --model ${{ inputs.model }}
+            --max-turns ${{ inputs.max_turns }}
+            --allowedTools "Read,Glob,Grep,Bash(git log:*),Bash(git show:*),Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh pr view:*),Bash(gh pr list:*)${{ inputs.extra_allowed_tools && format(',{0}', inputs.extra_allowed_tools) }}"
+            --json-schema '{"type":"object","properties":{"reply":{"type":"string","minLength":1},"questions":{"type":"array","maxItems":3,"items":{"type":"string"}},"decisions":{"type":"array","items":{"type":"string"}},"open":{"type":"array","items":{"type":"string"}}},"required":["reply","questions","decisions","open"]}'
+          prompt: |
+            REPO: ${{ github.repository }}
+            ISSUE: #${{ env.NUMBER }}
+            MAINTAINER: ${{ env.MAINTAINER }}
+
+            You are the planner. The maintainer has a rough idea in this issue and wants to think it
+            through with you before any work is planned. You only read: never edit files.
+
+            1. Read the issue and the whole thread:
+               `gh issue view ${{ env.NUMBER }} --json title,body,comments`.
+               Your earlier replies are the github-actions comments starting `<!-- planner-`.
+               Answer everything the maintainer wrote since your last reply. Only the maintainer
+               decides; comments by others are input.
+            2. Read what the idea touches: AGENTS.md, GLOSSARY.md, docs/ (ADRs and research),
+               the code, and related issues and PRs. Use the glossary's words.
+            3. Return the structured output. The workflow posts it.
+               - `reply`: Markdown, short enough to read on a phone. First reply: the problem as you
+                 understand it, 2 or 3 options with their trade-offs, and the one you recommend and
+                 why. Later replies: respond to the point, and don't repeat what is settled. Say so
+                 when the idea isn't worth building, already exists, or conflicts with AGENTS.md or
+                 an ADR. Mark what you assumed and didn't check. Don't put your questions here.
+               - `questions`: at most 3, the ones that change the result most, each with the answer
+                 you'd choose. Never ask what the code or the docs can tell you. Empty when nothing
+                 blocks planning; then end `reply` by suggesting the `ready-to-plan` label.
+               - `decisions`: everything the maintainer has decided so far in the thread, one line each.
+               - `open`: what is still undecided, one line each.
+
+            Project rules:
+            ${{ inputs.project_rules || 'none beyond AGENTS.md' }}
+
+      - name: Plan
+        id: plan
+        if: steps.prepare.outputs.mode == 'plan'
+        uses: anthropics/claude-code-action@8691f69327002595490e21392d8cf8d0308763df # v1.0.294
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          claude_args: >-
+            --model ${{ inputs.model }}
+            --max-turns ${{ inputs.max_turns }}
+            --allowedTools "Read,Glob,Grep,Bash(git log:*),Bash(git show:*),Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh pr view:*),Bash(gh pr list:*)${{ inputs.extra_allowed_tools && format(',{0}', inputs.extra_allowed_tools) }}"
+            --json-schema '{"type":"object","properties":{"notes":{"type":"string"},"epic":{"type":"object","properties":{"title":{"type":"string","minLength":1},"body":{"type":"string","minLength":1}},"required":["title","body"]},"issues":{"type":"array","minItems":1,"maxItems":15,"items":{"type":"object","properties":{"title":{"type":"string","minLength":1},"body":{"type":"string","minLength":1},"blocked_by":{"type":"array","items":{"type":"integer","minimum":1}}},"required":["title","body","blocked_by"]}}},"required":["notes","epic","issues"]}'
+          prompt: |
+            REPO: ${{ github.repository }}
+            ISSUE: #${{ env.NUMBER }}
+            MAINTAINER: ${{ env.MAINTAINER }}
+            BREAKDOWN VERSION: ${{ steps.prepare.outputs.version }}
+
+            You are the planner. The idea in this issue has been discussed: break it down into an epic
+            and sub-issues. You only read: never edit files. The maintainer approves the breakdown
+            before anything is created.
+
+            1. Read the issue and the whole thread:
+               `gh issue view ${{ env.NUMBER }} --json title,body,comments`.
+               The decisions are in the `<!-- planner-summary -->` comment and in the maintainer's
+               comments after it. Only the maintainer decides; comments by others are input.
+               If there is an earlier `<!-- planner-plan v=N -->` comment, revise the latest one with
+               what the maintainer wrote since, and leave the rest as it was.
+            2. Read AGENTS.md, GLOSSARY.md, docs/ and the code the work touches, and check for open
+               issues that already cover part of it.
+            3. Return the structured output. The workflow posts it.
+               - `epic`: the goal, why, the decisions made, and rules for every sub-issue.
+               - `issues`, in working order. Each is one pull request a developer agent can finish
+                 unattended without asking: a thin slice that works and is tested on its own. Use as
+                 few as the work needs (one is fine: then no epic is created). `body` has **Goal**,
+                 **What to do** (naming the files or modules involved), **Acceptance criteria** as a
+                 checklist, and **Out of scope**.
+               - `blocked_by`: positions (1 = the first) of earlier issues that must be merged first.
+                 Refer to other issues in the text by title: they have no numbers yet.
+               - `notes`: what changed since the previous version, risks, and anything you had to
+                 assume. Empty if there is nothing to say.
+
+            Project rules:
+            ${{ inputs.project_rules || 'none beyond AGENTS.md' }}
+
+      - name: Keep the execution log
+        if: always() && (steps.brainstorm.outputs.execution_file || steps.plan.outputs.execution_file) != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: planner-${{ env.NUMBER }}-run${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.brainstorm.outputs.execution_file || steps.plan.outputs.execution_file }}
+          retention-days: ${{ inputs.log_retention_days }}
+          if-no-files-found: ignore
+
+      - name: Publish
+        if: steps.prepare.outputs.mode != 'none'
+        shell: python
+        env:
+          MODE: ${{ steps.prepare.outputs.mode }}
+          VERSION: ${{ steps.prepare.outputs.version }}
+          PLAN_ID: ${{ steps.prepare.outputs.plan_id }}
+          OUTPUT: ${{ steps.brainstorm.outputs.structured_output || steps.plan.outputs.structured_output }}
+        run: |
+          import base64, gzip, json, os, re, subprocess
+
+          repo, number, mode = os.environ["GITHUB_REPOSITORY"], os.environ["NUMBER"], os.environ["MODE"]
+          BOT = "github-actions[bot]"
+
+          def gh(path, method="GET", data=None):
+              args = ["gh", "api", path, "--method", method]
+              if method == "GET":
+                  args += ["--paginate", "--slurp"]
+              if data is not None:
+                  args += ["--input", "-"]
+              out = subprocess.run(args, check=True, stdout=subprocess.PIPE, text=True,
+                                   input=None if data is None else json.dumps(data)).stdout
+              return json.loads(out) if out.strip() else None
+
+          def listing(path):
+              sep = "&" if "?" in path else "?"
+              return [item for page in gh(f"repos/{repo}/{path}{sep}per_page=100") for item in page]
+
+          def comment(body):
+              if len(body) > 65000:
+                  raise SystemExit("::error::The text is too long for a GitHub comment.")
+              gh(f"repos/{repo}/issues/{number}/comments", "POST", {"body": body})
+
+          def bullets(items, empty):
+              return "\n".join(f"- {item}" for item in items) or f"_{empty}_"
+
+          if mode != "create" and not os.environ["OUTPUT"]:
+              raise SystemExit("::error::The planner returned no structured output (see the planner artifact).")
+
+          if mode == "brainstorm":
+              out = json.loads(os.environ["OUTPUT"])
+              summary = "\n".join([
+                  "<!-- planner-summary -->", "### Decisions so far", bullets(out["decisions"], "None yet."),
+                  "", "### Open questions", bullets(out["open"], "None.")])
+              old = [c for c in listing(f"issues/{number}/comments")
+                     if c["user"]["login"] == BOT and c["body"].startswith("<!-- planner-summary -->")]
+              if old:
+                  gh(f"repos/{repo}/issues/comments/{old[0]['id']}", "PATCH", {"body": summary})
+              else:
+                  comment(summary)
+              body = "<!-- planner-reply -->\n" + out["reply"]
+              if out["questions"]:
+                  body += "\n\n### Questions\n" + "\n".join(f"{i}. {q}" for i, q in enumerate(out["questions"], 1))
+              comment(body)
+
+          elif mode == "plan":
+              plan, version = json.loads(os.environ["OUTPUT"]), os.environ["VERSION"]
+              issues = plan["issues"]
+              for i, item in enumerate(issues, 1):
+                  if any(not 1 <= b < i for b in item["blocked_by"]):
+                      raise SystemExit(f"::error::Issue {i} is blocked by itself or a later issue.")
+              parts = [f"<!-- planner-plan v={version} -->", f"## Breakdown v{version}: {plan['epic']['title']}"]
+              if plan["notes"].strip():
+                  parts += ["", plan["notes"]]
+              if len(issues) > 1:
+                  parts += ["", "<details><summary>Epic text</summary>", "", plan["epic"]["body"], "", "</details>"]
+              else:
+                  parts += ["", "_One issue, so no epic._"]
+              for i, item in enumerate(issues, 1):
+                  parts += ["", f"### {i}. {item['title']}"]
+                  if item["blocked_by"]:
+                      parts.append("Blocked by: " + ", ".join(str(b) for b in sorted(set(item["blocked_by"]))))
+                  parts += ["<details><summary>Details</summary>", "", item["body"], "", "</details>"]
+              data = base64.b64encode(gzip.compress(json.dumps(plan).encode())).decode()
+              parts += ["", "---", "Quote part of this comment and write `approved` to create these issues as "
+                        "`needs-triage`. Comment anything else to get a revised breakdown.",
+                        "", f"<!-- planner-data {data} -->"]
+              comment("\n".join(parts))
+
+          elif mode == "create":
+              source = gh(f"repos/{repo}/issues/comments/{os.environ['PLAN_ID']}")[0]
+              data = re.search(r"<!-- planner-data ([A-Za-z0-9+/=]+) -->\s*$", source["body"])
+              if source["user"]["login"] != BOT or not data:
+                  raise SystemExit("::error::The approved breakdown has no data to create issues from.")
+              plan = json.loads(gzip.decompress(base64.b64decode(data[1])))
+
+              # What an earlier, interrupted run already created.
+              idea = gh(f"repos/{repo}/issues/{number}")[0]
+              done = {}
+              for item in listing(f"issues?state=all&since={idea['created_at']}"):
+                  found = re.search(rf"<!-- planner idea={number} key=(\w+) -->\s*$", item["body"] or "")
+                  if found and item["user"]["login"] == BOT:
+                      done[found[1]] = item
+
+              def create(key, title, body):
+                  if key not in done:
+                      done[key] = gh(f"repos/{repo}/issues", "POST", {
+                          "title": title, "labels": ["needs-triage"],
+                          "body": f"{body}\n\nFrom the idea in #{number}.\n\n<!-- planner idea={number} key={key} -->"})
+                  return done[key]
+
+              issues = plan["issues"]
+              epic = create("epic", "Epic: " + re.sub(r"(?i)^epic:\s*", "", plan["epic"]["title"]),
+                            plan["epic"]["body"]) if len(issues) > 1 else None
+              made = [create(str(i), item["title"], item["body"]) for i, item in enumerate(issues, 1)]
+
+              if epic:
+                  path = f"issues/{epic['number']}/sub_issues"
+                  linked = {item["id"] for item in listing(path)}
+                  for item in made:
+                      if item["id"] not in linked:
+                          gh(f"repos/{repo}/{path}", "POST", {"sub_issue_id": item["id"]})
+              for item, issue in zip(issues, made):
+                  path = f"issues/{issue['number']}/dependencies/blocked_by"
+                  wanted = {made[b - 1]["id"] for b in item["blocked_by"]}
+                  if wanted:
+                      for blocker in sorted(wanted - {b["id"] for b in listing(path)}):
+                          gh(f"repos/{repo}/{path}", "POST", {"issue_id": blocker})
+
+              text = ["<!-- planner-reply -->"]
+              if epic:
+                  text += [f"Created the epic #{epic['number']} with:"]
+              else:
+                  text += ["Created:"]
+              text += [f"- #{issue['number']} {issue['title']}" for issue in made]
+              text += ["", "They are `needs-triage`: add `ready-for-development` to the ones the developer should start. "
+                       "This idea is now planned, so I'm closing it."]
+              comment("\n".join(text))
+              gh(f"repos/{repo}/issues/{number}", "PATCH", {
+                  "state": "closed", "state_reason": "completed",
+                  "labels": [label["name"] for label in idea["labels"] if label["name"] not in ("brainstorm", "ready-to-plan")]})
+
+      - name: Report a failure
+        if: failure()
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body "<!-- planner-reply -->
+          The planner failed: [see the run]($RUN_URL). Re-run it there, or comment again."

@@ -1,0 +1,13 @@
+# What the developer needs before it starts: toolchain, dependencies, network blocks.
+# The factory's developer.yml runs this after checking out the project.
+name: Developer setup
+description: Prepares the runner for the factory's developer
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 24
+        cache: npm
+    - run: npm ci
+      shell: bash

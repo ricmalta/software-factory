@@ -1,0 +1,17 @@
+# Run by hand once, from the default branch, to check the connection to the factory.
+# Delete it afterwards.
+name: Factory smoke test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  smoke:
+    permissions:
+      contents: read
+      id-token: write # Claude GitHub App token exchange
+    uses: ricmalta/software-factory/.github/workflows/smoke-test.yml@FACTORY_SHA # v0.1.0
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

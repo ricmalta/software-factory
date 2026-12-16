@@ -1,0 +1,43 @@
+# Runs the factory's developer when `ready-for-development` is added to an issue or PR.
+# The QA review starts it with workflow_dispatch (number = the PR), because labels added
+# with GITHUB_TOKEN start no workflows. Keep this file name, or set `developer_workflow` in the
+# QA callers.
+name: Developer
+
+on:
+  issues:
+    types: [labeled]
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      number:
+        description: Pull request number (same-repository PRs only)
+        type: string
+        required: true
+
+# Shared with the `cancel` job in triage-labels.yml. Other label events get a
+# unique group so they can't cancel a running developer.
+concurrency:
+  group: ready-for-development-${{ github.event.issue.number || github.event.pull_request.number || inputs.number }}-${{ (github.event_name == 'workflow_dispatch' || github.event.label.name == 'ready-for-development') && 'run' || github.run_id }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  developer:
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      id-token: write # Claude GitHub App token exchange
+      actions: read
+    uses: ricmalta/software-factory/.github/workflows/developer.yml@FACTORY_SHA # v0.1.0
+    with:
+      number: ${{ inputs.number }}
+      extra_allowed_tools: Bash(npm:*),Bash(npx:*)
+      verify: '`npm test` and `npm run typecheck`'
+      project_rules: |
+        - Example: never send requests to <host>; use the fixtures in <path>.
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

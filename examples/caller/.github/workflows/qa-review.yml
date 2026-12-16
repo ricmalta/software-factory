@@ -1,0 +1,25 @@
+# QA review outside CI: the `needs-qa` label, a developer PR marked ready for review, and
+# removing `qa-passed` after a push. After CI, the `qa-review` job in ci.yml calls the
+# factory directly.
+name: QA review
+
+on:
+  pull_request:
+    types: [labeled, ready_for_review, synchronize]
+
+permissions: {}
+
+jobs:
+  qa-review:
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write # Claude GitHub App token exchange
+      actions: write # the reviewer starts developer.yml
+      checks: read
+    uses: ricmalta/software-factory/.github/workflows/qa-review.yml@FACTORY_SHA # v0.1.0
+    with:
+      review_focus: Example - no hard-coded UI strings; an e2e test for UI changes.
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

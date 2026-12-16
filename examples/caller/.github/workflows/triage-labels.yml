@@ -1,0 +1,23 @@
+# Removing `ready-for-development` cancels a developer run still in progress.
+name: Triage labels
+
+on:
+  issues:
+    types: [unlabeled]
+  pull_request:
+    types: [unlabeled]
+
+permissions: {}
+
+jobs:
+  cancel:
+    if: github.event.label.name == 'ready-for-development'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Must match the concurrency group in developer.yml: joining it with
+    # cancel-in-progress cancels the running developer.
+    concurrency:
+      group: ready-for-development-${{ github.event.issue.number || github.event.pull_request.number }}-run
+      cancel-in-progress: true
+    steps:
+      - run: echo "ready-for-development removed; any running developer run was cancelled."

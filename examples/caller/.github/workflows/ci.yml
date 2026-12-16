@@ -1,0 +1,48 @@
+# Example CI: the project's own gates, then the factory's QA review on developer PRs.
+# Only the `qa-review` job matters here; copy it into the project's CI.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  # Cancelling outdated PR runs also cancels the review of an outdated push.
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - run: echo "Replace with the project's checks"
+
+  qa-review:
+    name: QA review
+    # Developer PRs only, after every gate, whatever the results: the reviewer reports failed
+    # jobs as findings. Others can ask with the `needs-qa` label.
+    if: >-
+      always() && !cancelled() && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.user.login == 'claude[bot]'
+    needs: [quality] # every gate
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write # Claude GitHub App token exchange
+      actions: write # the reviewer starts developer.yml
+      checks: read
+    uses: ricmalta/software-factory/.github/workflows/qa-review.yml@FACTORY_SHA # v0.1.0
+    with:
+      ci: quality=${{ needs.quality.result }}
+      review_focus: Example - no hard-coded UI strings; an e2e test for UI changes.
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
