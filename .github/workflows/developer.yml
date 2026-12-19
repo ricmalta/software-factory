@@ -166,6 +166,20 @@ jobs:
         if: hashFiles('.github/actions/developer-setup/action.yml') != ''
         uses: ./.github/actions/developer-setup # zizmor: ignore[self-repository]
 
+      # What the developer posts or pushes after this moment counts as its output
+      # (see "Check the pull request").
+      - name: Record the start
+        id: start
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_PR: ${{ env.KIND == 'pull request' }}
+        run: |
+          set -euo pipefail
+          echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          if [ "$IS_PR" = true ]; then
+            echo "head_sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq .head.sha)" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run the developer
         id: developer
         uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
@@ -181,14 +195,21 @@ jobs:
           claude_args: >-
             --model ${{ inputs.model }}
             --max-turns ${{ inputs.max_turns }}
-            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(git:*),Bash(gh issue:*),Bash(gh pr:*)${{ inputs.extra_allowed_tools && format(',{0}', inputs.extra_allowed_tools) }}"
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(git:*),Bash(gh issue:*),Bash(gh pr:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(wc:*)${{ inputs.extra_allowed_tools && format(',{0}', inputs.extra_allowed_tools) }}"
           prompt: |
             REPO: ${{ github.repository }}
             ${{ env.KIND }} #${{ env.NUMBER }} was marked `ready-for-development` (by a maintainer or the QA reviewer).
-            You are working on it unattended.
+            You are working on it unattended: nobody reads your final message, only what you post
+            on GitHub. A run that ends with neither a pull request nor a comment is reported as failed.
             EARLIER BRANCH: ${{ steps.work.outputs.branch || 'none' }}
             EARLIER PULL REQUEST: ${{ steps.work.outputs.pr && format('#{0}', steps.work.outputs.pr) || 'none' }}
             BRANCH NAMES ALREADY USED: ${{ steps.work.outputs.used || 'none' }}
+
+            Shell commands: only the allowed ones run (git, gh issue, gh pr, ls, cat, head, tail, wc,
+            plus any the project adds); anything else is refused. Run each command from the repository
+            root on its own: don't start it with `cd` or chain commands with `&&` or `;` (use the
+            tool's own directory or workspace option instead). Use Read, Glob and Grep to look at
+            files. If a command is refused, rewrite it within these rules; don't give up.
 
             1. Read the ${{ env.KIND }} and its comments with `gh issue view` / `gh pr view --comments`.
             2. Follow AGENTS.md and docs/agents/ (if it exists), plus the project rules at the end.
@@ -242,8 +263,10 @@ jobs:
           retention-days: ${{ inputs.log_retention_days }}
           if-no-files-found: ignore
 
-      # The model can open PRs, so check the result: one open PR per issue, and for new work the
-      # agreed branch name and PR title. Nothing is closed or renamed: a failed run asks a human.
+      # The model can open PRs, so check the result: the run left a PR, a push or a comment (a run can
+      # end "successfully" after refused commands having done nothing), one open PR per issue, and
+      # for new work the agreed branch name and PR title. Nothing is closed or renamed: a failed run
+      # asks a human.
       - name: Check the pull request
         if: steps.developer.outcome == 'success'
         env:
@@ -251,6 +274,9 @@ jobs:
           HEAD_REF: ${{ steps.pr.outputs.head_ref || github.event.pull_request.head.ref }}
           EARLIER_BRANCH: ${{ steps.work.outputs.branch }}
           EARLIER_PR: ${{ steps.work.outputs.pr }}
+          SINCE: ${{ steps.start.outputs.at }}
+          START_SHA: ${{ steps.start.outputs.head_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         shell: python
         run: |
           import json, os, re, subprocess
@@ -283,8 +309,21 @@ jobs:
               gh(f"repos/{repo}/issues/{number}/comments", "-f", f"body={text}")
               raise SystemExit("::error::" + text.replace("\n", " "))
 
+          def commented():
+              """Whether a bot (the developer) commented on the triggering issue or PR during the run."""
+              since = os.environ["SINCE"]
+              return any(c["created_at"] >= since and c["user"]["login"].endswith("[bot]")
+                         for c in listing(f"issues/{number}/comments?since={since}&per_page=100"))
+
+          NOTHING = (f"The developer run ended without {{}}: {os.environ['RUN_URL']}\n\n"
+                     "Its execution log is kept as the run's `developer-…` artifact. "
+                     "To try again, remove and add `ready-for-development`.")
+
           issue, from_issue = number, os.environ["KIND"] == "issue"
           if not from_issue:
+              pushed = gh(f"repos/{repo}/pulls/{number}")["head"]["sha"] != os.environ["START_SHA"]
+              if not pushed and not commented():
+                  stop(NOTHING.format("a push or a comment"))
               found = re.match(rf"(?:(?:{TYPES})/(\d+)-|agent/issue-(\d+)$)", os.environ["HEAD_REF"])
               if not found:
                   raise SystemExit(0)  # not a branch for an issue
@@ -303,6 +342,8 @@ jobs:
           if not from_issue:
               raise SystemExit(0)
           if not prs:
+              if not commented():
+                  stop(NOTHING.format("a pull request or a comment"))
               print("::warning::The developer opened no pull request. Its comment on the issue should say why.")
               raise SystemExit(0)
 
